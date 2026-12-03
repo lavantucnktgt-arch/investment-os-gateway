@@ -2693,3 +2693,4 @@ async def _restore_rs_checkpoint_on_startup():
         RS_CACHE["checkpoint_persisted"] = False
         RS_CACHE["checkpoint_error"] = f"Neon startup check failed: {type(exc).__name__}: {str(exc)[:180]}"
     return None
+psycopg[binary]>=3.2,<4
