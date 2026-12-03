@@ -5,19 +5,247 @@ import asyncio
 import time
 import json
 import os
+import uuid
 import base64
 import gzip
 import urllib.request
 import urllib.error
 import httpx
  
+try:
+    import psycopg
+except Exception:
+    psycopg = None
+ 
 from adapters.dnse import fetch_dnse_ohlcv
  
  
 app = FastAPI(
     title="Investment OS Data Gateway",
-    version="8.0.0",
+    version="8.1.0",
 )
+ 
+# ---------------------------------------------------------------------------
+# NEON POSTGRES STORAGE (Render Free compatible; no local persistent disk)
+# ---------------------------------------------------------------------------
+NEON_SCHEMA_VERSION = 1
+ 
+ 
+def _db_connect():
+    """Open a short-lived Neon connection. DATABASE_URL must be set on Render."""
+    dsn = os.getenv("DATABASE_URL", "").strip()
+    if not dsn:
+        raise RuntimeError("DATABASE_URL is not configured in Render")
+    if psycopg is None:
+        raise RuntimeError("Missing dependency psycopg[binary]; add it to requirements.txt")
+    return psycopg.connect(dsn, connect_timeout=12)
+ 
+ 
+def _db_init():
+    """Create the small set of tables used for resumable RS storage."""
+    with _db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS investment_rs_runs (
+                    run_id TEXT PRIMARY KEY,
+                    symbols JSONB NOT NULL,
+                    days INTEGER NOT NULL,
+                    concurrency INTEGER NOT NULL,
+                    batch_size INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'RUNNING',
+                    ranking_status TEXT NOT NULL DEFAULT 'NOT_READY',
+                    requested_symbols INTEGER NOT NULL,
+                    processed_symbols INTEGER NOT NULL DEFAULT 0,
+                    eligible_symbols INTEGER NOT NULL DEFAULT 0,
+                    empty_symbols INTEGER NOT NULL DEFAULT 0,
+                    insufficient_history_symbols INTEGER NOT NULL DEFAULT 0,
+                    failed_symbols INTEGER NOT NULL DEFAULT 0,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    finished_at TIMESTAMPTZ
+                )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS investment_rs_results (
+                    run_id TEXT NOT NULL REFERENCES investment_rs_runs(run_id) ON DELETE CASCADE,
+                    symbol TEXT NOT NULL,
+                    result JSONB NOT NULL,
+                    result_status TEXT NOT NULL,
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    PRIMARY KEY (run_id, symbol)
+                )
+            """)
+            cur.execute("CREATE INDEX IF NOT EXISTS investment_rs_runs_status_idx ON investment_rs_runs(status, updated_at DESC)")
+        conn.commit()
+    return True
+ 
+ 
+def _db_create_run(symbols, days, concurrency, batch_size):
+    _db_init()
+    run_id = uuid.uuid4().hex
+    with _db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                INSERT INTO investment_rs_runs
+                (run_id, symbols, days, concurrency, batch_size, requested_symbols, status, ranking_status)
+                VALUES (%s, %s::jsonb, %s, %s, %s, %s, 'RUNNING', 'NOT_READY')
+            """, (run_id, json.dumps(symbols), days, concurrency, batch_size, len(symbols)))
+        conn.commit()
+    return run_id
+ 
+ 
+def _db_save_batch(run_id, results):
+    if not run_id:
+        raise RuntimeError("run_id is required to persist RS batch")
+    _db_init()
+    with _db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM investment_rs_runs WHERE run_id=%s", (run_id,))
+            if not cur.fetchone():
+                raise RuntimeError("RS run was not found in Neon; start a new run")
+            for item in results:
+                symbol = str(item.get("symbol", "")).strip().upper()
+                if not symbol:
+                    continue
+                cur.execute("""
+                    INSERT INTO investment_rs_results (run_id, symbol, result, result_status)
+                    VALUES (%s, %s, %s::jsonb, %s)
+                    ON CONFLICT (run_id, symbol) DO UPDATE SET
+                      result=EXCLUDED.result,
+                      result_status=EXCLUDED.result_status,
+                      updated_at=NOW()
+                """, (run_id, symbol, json.dumps(item, ensure_ascii=False), str(item.get("status", "ERROR"))))
+            cur.execute("""
+                UPDATE investment_rs_runs r SET
+                  processed_symbols=(SELECT COUNT(*) FROM investment_rs_results x WHERE x.run_id=r.run_id),
+                  eligible_symbols=(SELECT COUNT(*) FROM investment_rs_results x WHERE x.run_id=r.run_id AND x.result_status='ELIGIBLE'),
+                  empty_symbols=(SELECT COUNT(*) FROM investment_rs_results x WHERE x.run_id=r.run_id AND x.result_status='EMPTY'),
+                  insufficient_history_symbols=(SELECT COUNT(*) FROM investment_rs_results x WHERE x.run_id=r.run_id AND x.result_status='INSUFFICIENT_HISTORY'),
+                  failed_symbols=(SELECT COUNT(*) FROM investment_rs_results x WHERE x.run_id=r.run_id AND x.result_status='ERROR'),
+                  status='RUNNING', ranking_status='NOT_READY', updated_at=NOW()
+                WHERE r.run_id=%s
+            """, (run_id,))
+        conn.commit()
+    return True
+ 
+ 
+def _db_run_exists(run_id):
+    _db_init()
+    with _db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM investment_rs_runs WHERE run_id=%s", (run_id,))
+            return cur.fetchone() is not None
+ 
+ 
+def _db_get_run(run_id):
+    _db_init()
+    with _db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""SELECT run_id, symbols, days, concurrency, batch_size, status, ranking_status,
+                                 requested_symbols, processed_symbols, eligible_symbols, empty_symbols,
+                                 insufficient_history_symbols, failed_symbols, created_at, updated_at
+                          FROM investment_rs_runs WHERE run_id=%s""", (run_id,))
+            row = cur.fetchone()
+            if not row:
+                return None
+            keys = ["run_id", "symbols", "days", "concurrency", "batch_size", "status", "ranking_status",
+                    "requested_symbols", "processed_symbols", "eligible_symbols", "empty_symbols",
+                    "insufficient_history_symbols", "failed_symbols", "created_at", "updated_at"]
+            data = dict(zip(keys, row))
+            cur.execute("SELECT result FROM investment_rs_results WHERE run_id=%s", (run_id,))
+            data["results"] = [r[0] for r in cur.fetchall()]
+            return data
+ 
+ 
+def _db_get_latest_resumable():
+    _db_init()
+    with _db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""SELECT run_id FROM investment_rs_runs
+                          WHERE status IN ('RUNNING','INCOMPLETE')
+                            AND updated_at > NOW() - INTERVAL '7 days'
+                          ORDER BY updated_at DESC LIMIT 1""")
+            row = cur.fetchone()
+    return _db_get_run(row[0]) if row else None
+ 
+ 
+def _db_finalize_run(run_id, symbols, results, days, concurrency, batch_size):
+    _db_init()
+    _db_save_batch(run_id, results)
+    by_symbol = {str(x.get("symbol", "")).upper(): x for x in results if isinstance(x, dict) and x.get("symbol")}
+    missing = [s for s in symbols if s not in by_symbol]
+    failed = [s for s in symbols if s in by_symbol and by_symbol[s].get("status") == "ERROR"]
+    if missing or failed:
+        raise RuntimeError(f"Cannot finalize RS: missing={len(missing)}, failed={len(failed)}")
+    with _db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""UPDATE investment_rs_runs SET status='FINAL', ranking_status='FINAL',
+                          processed_symbols=%s, eligible_symbols=%s, empty_symbols=%s,
+                          insufficient_history_symbols=%s, failed_symbols=0,
+                          days=%s, concurrency=%s, batch_size=%s,
+                          finished_at=NOW(), updated_at=NOW() WHERE run_id=%s""",
+                        (len(results), sum(1 for x in results if x.get('status')=='ELIGIBLE'),
+                         sum(1 for x in results if x.get('status')=='EMPTY'),
+                         sum(1 for x in results if x.get('status')=='INSUFFICIENT_HISTORY'),
+                         days, concurrency, batch_size, run_id))
+        conn.commit()
+    return True
+ 
+ 
+def _db_restore_latest_final():
+    _db_init()
+    with _db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT run_id FROM investment_rs_runs WHERE ranking_status='FINAL' ORDER BY finished_at DESC NULLS LAST LIMIT 1")
+            row = cur.fetchone()
+    if not row:
+        return None
+    return _db_get_run(row[0])
+ 
+ 
+def _db_healthcheck():
+    _db_init()
+    with _db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("CREATE TABLE IF NOT EXISTS investment_rs_healthcheck (probe_key TEXT PRIMARY KEY, checked_at TIMESTAMPTZ NOT NULL)")
+            cur.execute("INSERT INTO investment_rs_healthcheck (probe_key, checked_at) VALUES ('render_probe', NOW()) ON CONFLICT (probe_key) DO UPDATE SET checked_at=EXCLUDED.checked_at")
+            cur.execute("SELECT current_database(), NOW(), checked_at FROM investment_rs_healthcheck WHERE probe_key='render_probe'")
+            row = cur.fetchone()
+        conn.commit()
+    return {"connected": True, "database": row[0], "server_time": row[1].isoformat(), "write_read_test": "OK"}
+ 
+ 
+def _load_final_run_into_cache(run):
+    """Rebuild in-memory response cache from the durable Neon results."""
+    if not run or run.get("ranking_status") != "FINAL":
+        return False
+    symbols = run.get("symbols") or []
+    by_symbol = {str(x.get("symbol", "")).upper(): x for x in run.get("results", []) if isinstance(x, dict) and x.get("symbol")}
+    ordered = [by_symbol[s] for s in symbols if s in by_symbol]
+    rows = _build_rs_rows(ordered)
+    RS_CACHE.update({
+        "status": run.get("status", "OK"), "ranking_status": "FINAL",
+        "requested_symbols": run.get("requested_symbols", len(symbols)),
+        "processed_symbols": run.get("processed_symbols", len(ordered)),
+        "successful_symbols": sum(1 for x in ordered if x.get("status") in ("ELIGIBLE", "INSUFFICIENT_HISTORY")),
+        "eligible_symbols": len(rows), "empty_symbols": sum(1 for x in ordered if x.get("status")=="EMPTY"),
+        "insufficient_history_symbols": sum(1 for x in ordered if x.get("status")=="INSUFFICIENT_HISTORY"),
+        "failed_symbols": sum(1 for x in ordered if x.get("status")=="ERROR"),
+        "days": run.get("days", 600), "concurrency": run.get("concurrency", 6),
+        "batch_size": run.get("batch_size", 50),
+        "completed_batches": (len(symbols) + run.get("batch_size", 50) - 1) // run.get("batch_size", 50),
+        "total_batches": (len(symbols) + run.get("batch_size", 50) - 1) // run.get("batch_size", 50),
+        "symbols": symbols, "results": ordered, "rows": rows,
+        "by_symbol": {x["symbol"]: x for x in rows},
+        "storage_mode": "NEON_POSTGRES", "checkpoint_persisted": True,
+        "checkpoint_saved_at": run.get("updated_at").isoformat() if run.get("updated_at") else None,
+        "checkpoint_error": None,
+        "storage_note": "RS results are stored in Neon PostgreSQL and can be restored after Render restart.",
+        "formula": {"3m": 0.40, "6m": 0.30, "9m": 0.20, "12m": 0.10},
+        "minimum_candles": 251,
+    })
+    return True
+ 
  
  
 VCI_SYMBOLS_URL = "https://trading.vietcap.com.vn/api/price/symbols/getAll"
@@ -209,78 +437,16 @@ def _save_rs_checkpoint(all_results):
  
  
 def _restore_rs_checkpoint():
-    """Restore a finalized RS result set from GitHub into this Render process."""
+    """Compatibility wrapper: restore finalized RS from Neon, never GitHub."""
     if RS_CACHE.get("ranking_status") == "FINAL" and RS_CACHE.get("by_symbol"):
         return True
- 
-    existing, error = _github_contents_request("GET")
-    if error == "HTTP 404":
-        return False
-    if error or not existing:
-        RS_CACHE["checkpoint_error"] = error or "Checkpoint not found"
-        return False
- 
     try:
-        encoded = existing.get("content", "")
-        if not encoded:
-            raise ValueError("GitHub checkpoint has no content")
-        compressed = base64.b64decode("".join(encoded.split()))
-        payload = json.loads(gzip.decompress(compressed).decode("utf-8"))
-        results = payload.get("results")
-        symbols = payload.get("symbols")
-        if payload.get("ranking_status") != "FINAL" or not isinstance(results, list) or not results:
-            raise ValueError("GitHub checkpoint is not a finalized RS dataset")
- 
-        results_by_symbol = {
-            str(item.get("symbol", "")).upper(): item
-            for item in results if isinstance(item, dict) and item.get("symbol")
-        }
-        ordered = [results_by_symbol[s] for s in symbols if s in results_by_symbol] if isinstance(symbols, list) else list(results_by_symbol.values())
-        if not ordered:
-            raise ValueError("GitHub checkpoint contains no usable RS results")
- 
-        rows = _build_rs_rows(ordered)
-        RS_CACHE.update({
-            "status": payload.get("status", "OK"),
-            "ranking_status": "FINAL",
-            "started_at": None,
-            "finished_at": payload.get("saved_at"),
-            "elapsed_ms": None,
-            "requested_symbols": payload.get("requested_symbols", len(ordered)),
-            "processed_symbols": len(ordered),
-            "successful_symbols": sum(1 for x in ordered if x.get("status") in ("ELIGIBLE", "INSUFFICIENT_HISTORY")),
-            "eligible_symbols": len(rows),
-            "empty_symbols": sum(1 for x in ordered if x.get("status") == "EMPTY"),
-            "insufficient_history_symbols": sum(1 for x in ordered if x.get("status") == "INSUFFICIENT_HISTORY"),
-            "failed_symbols": sum(1 for x in ordered if x.get("status") == "ERROR"),
-            "days": payload.get("days", 600),
-            "concurrency": payload.get("concurrency", 8),
-            "batch_size": payload.get("batch_size", 50),
-            "current_batch": (len(ordered) + payload.get("batch_size", 50) - 1) // payload.get("batch_size", 50),
-            "completed_batches": (len(ordered) + payload.get("batch_size", 50) - 1) // payload.get("batch_size", 50),
-            "total_batches": (len(ordered) + payload.get("batch_size", 50) - 1) // payload.get("batch_size", 50),
-            "last_batch_status": "RESTORED",
-            "checkpoint_saved_at": payload.get("saved_at"),
-            "checkpoint_persisted": True,
-            "checkpoint_error": None,
-            "storage_mode": "GITHUB_CHECKPOINT",
-            "storage_note": "Final RS results restored from GitHub.",
-            "formula": payload.get("formula", {"3m": 0.40, "6m": 0.30, "9m": 0.20, "12m": 0.10}),
-            "minimum_candles": payload.get("minimum_candles", 251),
-            "symbols": symbols if isinstance(symbols, list) else [x.get("symbol") for x in ordered],
-            "rows": rows,
-            "by_symbol": {row["symbol"]: row for row in rows},
-            "errors": [],
-            "history_counts": [x.get("count", 0) for x in ordered if x.get("count", 0) > 0],
-            "results": ordered,
-        })
-        return True
+        return _load_final_run_into_cache(_db_restore_latest_final())
     except Exception as exc:
         RS_CACHE["checkpoint_persisted"] = False
-        RS_CACHE["checkpoint_error"] = f"Restore failed: {type(exc).__name__}: {exc}"[:240]
+        RS_CACHE["checkpoint_error"] = f"Neon restore failed: {type(exc).__name__}: {str(exc)[:180]}"
+        RS_CACHE["storage_mode"] = "NEON_POSTGRES"
         return False
- 
- 
 def _delete_rs_checkpoint():
     """Delete the remote checkpoint when the user explicitly resets RS."""
     existing, error = _github_contents_request("GET")
@@ -1359,7 +1525,7 @@ async def leaders(
     if RS_CACHE.get("status") not in ("OK", "PARTIAL") or RS_CACHE.get("ranking_status") != "FINAL":
         return {
             "source": "Investment OS", "status": "DATA_INSUFFICIENT",
-            "version": "LEADER_V7_5_RS60_VALUE_RATIO40_GITHUB_CHECKPOINT",
+            "version": "LEADER_V7_6_RS60_VALUE_RATIO40_NEON_POSTGRES",
             "reason": "RS cache is not ready", "next": "Check /rs-status",
         }
  
@@ -1419,7 +1585,7 @@ async def leaders(
     return {
         "source": "VCI current quote + DNSE daily OHLCV",
         "status": "OK",
-        "version": "LEADER_V7_5_RS60_VALUE_RATIO40_GITHUB_CHECKPOINT",
+        "version": "LEADER_V7_6_RS60_VALUE_RATIO40_NEON_POSTGRES",
         "weights": {"rs": 0.60, "liquidity": 0.40},
         "group_strength_in_formula": False,
         "liquidity_formula": "min(100, 50 * (current_value / previous_10_session_avg_value))",
@@ -1625,8 +1791,7 @@ async def _initialize_rs_batch_run(days=600, concurrency=8, limit=100, batch_siz
         "history_counts": [],
         "results": [],
     }
-    # RAM-only: do not require a GitHub checkpoint to start RS processing.
-    _save_rs_checkpoint([])
+    RS_CACHE["storage_mode"] = "NEON_POSTGRES"
     return batches
  
  
@@ -1721,9 +1886,9 @@ async def _process_rs_batch(batch_number: int):
             for item in all_results if item.get("status") == "ERROR"
         ][:50]
         RS_CACHE["checkpoint_saved_at"] = time.time()
-        if not _save_rs_checkpoint(all_results):
-            RS_CACHE["last_batch_status"] = "CHECKPOINT_FAILED"
-            RS_CACHE["errors"].append({"error": "Checkpoint save failed"})
+        RS_CACHE["storage_mode"] = "NEON_POSTGRES"
+        RS_CACHE["checkpoint_persisted"] = False
+        RS_CACHE["checkpoint_error"] = "Legacy /rs-batch path is not the Neon batch runner; use /rs-run-all."
  
         batch_elapsed = round((time.perf_counter() - started) * 1000, 1)
         next_batch = batch_number + 1 if batch_number < total_batches else None
@@ -1767,45 +1932,23 @@ async def rs_refresh(
     limit: int = Query(100, ge=0, le=2000),
     batch_size: int = Query(50, ge=25, le=100),
 ):
-    """Initialize RS Batch V3; does not run history in the background."""
-    try:
-        batches = await _initialize_rs_batch_run(
-            days=days,
-            concurrency=concurrency,
-            limit=limit,
-            batch_size=batch_size,
-        )
-        return {
-            "status": "STARTED",
-            "engine": "RS Batch V3 - one HTTP request per batch",
-            "formula": {
-                "3m": "40% × % price change in latest ~63 sessions",
-                "6m": "30% × % price change in latest ~126 sessions",
-                "9m": "20% × % price change in latest ~189 sessions",
-                "12m": "10% × % price change in latest ~250 sessions",
-            },
-            "minimum_candles": 251,
-            "vnindex_in_formula": False,
-            "requested_symbols": RS_CACHE["requested_symbols"],
-            "batch_size": batch_size,
-            "total_batches": len(batches),
-            "next": "Call /rs-batch?batch=1",
-        }
-    except Exception as exc:
-        return {"status": "ERROR", "error": str(exc)}
+    """Legacy endpoint disabled; use the Neon-backed browser runner."""
+    return {"status": "USE_NEON_RUNNER", "next": "/rs-run-all?limit=1522&days=600&concurrency=4&batch_size=50"}
  
  
 @app.get("/rs-batch")
 async def rs_batch(
     batch: int = Query(1, ge=1, description="Batch number, starting at 1"),
 ):
-    """Process exactly one RS batch and return the next batch to call."""
-    return await _process_rs_batch(batch)
+    """Legacy endpoint disabled; use the Neon-backed browser runner."""
+    return {"status": "USE_NEON_RUNNER", "next": "/rs-run-all?limit=1522&days=600&concurrency=4&batch_size=50"}
  
  
 @app.get("/rs-finalize")
 async def rs_finalize():
-    """Finalize the complete cross-sectional RS 1-99 ranking."""
+    """Legacy endpoint disabled; the Neon browser runner finalizes and persists RS."""
+    return {"status": "USE_NEON_RUNNER", "next": "/rs-run-all?limit=1522&days=600&concurrency=4&batch_size=50"}
+ 
     global RS_CACHE
  
     if RS_CACHE.get("requested_symbols", 0) == 0:
@@ -1854,12 +1997,20 @@ async def rs_finalize():
  
 @app.get("/rs-status")
 async def rs_status():
-    if RS_CACHE.get("requested_symbols", 0) == 0:
-        _restore_rs_checkpoint()
- 
+    if not RS_CACHE.get("by_symbol"):
+        try:
+            _load_final_run_into_cache(_db_restore_latest_final())
+        except Exception:
+            pass
     processed = RS_CACHE.get("processed_symbols", 0)
     requested = RS_CACHE.get("requested_symbols", 0)
- 
+    try:
+        db = _db_healthcheck()
+        db_status = "CONNECTED"
+        db_error = None
+    except Exception as exc:
+        db_status = "ERROR"
+        db_error = f"{type(exc).__name__}: {str(exc)[:180]}"
     return {
         "status": RS_CACHE.get("status"),
         "ranking_status": RS_CACHE.get("ranking_status"),
@@ -1871,8 +2022,7 @@ async def rs_status():
         "empty_symbols": RS_CACHE.get("empty_symbols", 0),
         "insufficient_history_symbols": RS_CACHE.get("insufficient_history_symbols", 0),
         "failed_symbols": RS_CACHE.get("failed_symbols", 0),
-        "days": RS_CACHE.get("days"),
-        "concurrency": RS_CACHE.get("concurrency"),
+        "days": RS_CACHE.get("days"), "concurrency": RS_CACHE.get("concurrency"),
         "batch_size": RS_CACHE.get("batch_size"),
         "current_batch": RS_CACHE.get("current_batch", 0),
         "completed_batches": RS_CACHE.get("completed_batches", 0),
@@ -1881,12 +2031,11 @@ async def rs_status():
         "checkpoint_saved_at": RS_CACHE.get("checkpoint_saved_at"),
         "checkpoint_persisted": bool(RS_CACHE.get("checkpoint_persisted", False)),
         "checkpoint_error": RS_CACHE.get("checkpoint_error"),
-        "checkpoint_file": "GitHub RS checkpoint",
-        "storage_mode": RS_CACHE.get("storage_mode", "GITHUB_CHECKPOINT"),
-        "storage_note": RS_CACHE.get(
-            "storage_note",
-            "RS data remains in RAM until a GitHub checkpoint is successfully saved."
-        ),
+        "checkpoint_file": "Neon PostgreSQL",
+        "storage_mode": "NEON_POSTGRES",
+        "database_status": db_status,
+        "database_error": db_error,
+        "storage_note": "RS batches and final results are stored in Neon PostgreSQL.",
         "minimum_candles": RS_CACHE.get("minimum_candles", 251),
         "formula": RS_CACHE.get("formula"),
         "vnindex_in_formula": False,
@@ -1895,21 +2044,31 @@ async def rs_status():
     }
  
  
+@app.get("/storage-check")
+async def storage_check():
+    """Safe diagnostic: create tables and verify one database read/write transaction."""
+    try:
+        result = _db_healthcheck()
+        return {"status": "OK", "storage_mode": "NEON_POSTGRES", **result,
+                "message": "Neon connection and RS tables are ready. No RS calculation was started."}
+    except Exception as exc:
+        return {"status": "ERROR", "storage_mode": "NEON_POSTGRES",
+                "error": f"{type(exc).__name__}: {str(exc)[:240]}"}
  
- 
-# ---------------------------------------------------------------------------
 # RS BATCH V5: STATELESS BATCH API
 # The browser carries the run manifest/results in localStorage. Each HTTP
 # batch request is self-contained and does not depend on server RAM/files.
 # ---------------------------------------------------------------------------
  
 class RSBatchRequest(BaseModel):
+    run_id: str = Field(min_length=16, max_length=64)
     symbols: list[str] = Field(min_length=1, max_length=100)
     days: int = Field(default=600, ge=400, le=900)
     concurrency: int = Field(default=6, ge=1, le=12)
  
  
 class RSFinalizeRequest(BaseModel):
+    run_id: str = Field(min_length=16, max_length=64)
     symbols: list[str] = Field(min_length=1, max_length=2000)
     results: list[dict] = Field(max_length=2000)
     days: int = Field(default=600, ge=400, le=900)
@@ -1918,51 +2077,77 @@ class RSFinalizeRequest(BaseModel):
  
  
 @app.get("/rs-universe")
-async def rs_universe(limit: int = Query(1522, ge=1, le=2000)):
-    """Return a stable symbol manifest for browser-managed resumable runs."""
-    universe = await _load_vci_symbols_only()
-    if "error" in universe:
-        return {"status": "ERROR", "message": universe["error"]}
-    symbols = universe.get("symbols", [])[:limit]
-    if not symbols:
-        return {"status": "EMPTY", "message": "No eligible stock symbols"}
-    return {
-        "status": "OK",
-        "source": "VCI",
-        "requested_symbols": len(symbols),
-        "symbols": symbols,
-    }
+async def rs_universe(limit: int = Query(1522, ge=1, le=2000), days: int = Query(600, ge=400, le=900), concurrency: int = Query(4, ge=1, le=12), batch_size: int = Query(50, ge=25, le=100)):
+    """Create a durable RS run manifest in Neon before any history batch starts."""
+    try:
+        _db_init()
+        universe = await _load_vci_symbols_only()
+        if "error" in universe:
+            return {"status": "ERROR", "message": universe["error"]}
+        symbols = universe.get("symbols", [])[:limit]
+        if not symbols:
+            return {"status": "EMPTY", "message": "No eligible stock symbols"}
+        run_id = _db_create_run(symbols, days, concurrency, batch_size)
+        return {"status": "OK", "source": "VCI", "run_id": run_id,
+                "requested_symbols": len(symbols), "symbols": symbols,
+                "storage_mode": "NEON_POSTGRES"}
+    except Exception as exc:
+        return {"status": "STORAGE_ERROR", "message": f"Cannot initialize Neon storage: {type(exc).__name__}: {exc}"}
  
  
+@app.get("/rs-resume")
+async def rs_resume():
+    """Return the latest incomplete durable RS run, if one exists."""
+    try:
+        run = _db_get_latest_resumable()
+        if not run:
+            return {"status": "NO_RESUMABLE_RUN"}
+        return {"status": "OK", "run_id": run["run_id"], "symbols": run["symbols"],
+                "results": run["results"], "days": run["days"],
+                "concurrency": run["concurrency"], "batch_size": run["batch_size"],
+                "processed_symbols": run["processed_symbols"], "storage_mode": "NEON_POSTGRES"}
+    except Exception as exc:
+        return {"status": "STORAGE_ERROR", "message": f"Cannot resume from Neon: {type(exc).__name__}: {exc}"}
+ 
+ 
+@app.get("/rs-run-restore")
+async def rs_run_restore(run_id: str = Query(..., min_length=16, max_length=64)):
+    """Restore all already-persisted batch results for a specific run."""
+    try:
+        run = _db_get_run(run_id)
+        if not run:
+            return {"status": "NOT_FOUND"}
+        return {"status": "OK", "run_id": run_id, "symbols": run["symbols"],
+                "results": run["results"], "ranking_status": run["ranking_status"],
+                "storage_mode": "NEON_POSTGRES"}
+    except Exception as exc:
+        return {"status": "STORAGE_ERROR", "message": f"Cannot read Neon run: {type(exc).__name__}: {exc}"}
 @app.post("/rs-batch-stateless")
 async def rs_batch_stateless(payload: RSBatchRequest):
-    """Process one explicit symbol batch without requiring server-side run state."""
-    symbols = list(dict.fromkeys(
-        str(s).strip().upper() for s in payload.symbols if str(s).strip()
-    ))
-    if not symbols:
-        return {"status": "EMPTY", "results": []}
-    started = time.perf_counter()
-    results = await _load_rs_history_batch(
-        symbols=symbols,
-        days=payload.days,
-        concurrency=payload.concurrency,
-    )
-    return {
-        "status": "BATCH_COMPLETE",
-        "batch_symbols": len(symbols),
-        "processed_symbols": len(results),
-        "eligible_symbols": sum(1 for r in results if r.get("status") == "ELIGIBLE"),
-        "empty_symbols": sum(1 for r in results if r.get("status") == "EMPTY"),
-        "insufficient_history_symbols": sum(
-            1 for r in results if r.get("status") == "INSUFFICIENT_HISTORY"
-        ),
-        "failed_symbols": sum(1 for r in results if r.get("status") == "ERROR"),
-        "elapsed_ms": round((time.perf_counter() - started) * 1000, 1),
-        "results": results,
-    }
- 
- 
+    """Process one batch and durably save its result rows to Neon before replying."""
+    try:
+        if not _db_run_exists(payload.run_id):
+            raise RuntimeError("RS run was not found in Neon; start or resume a run first")
+        symbols = list(dict.fromkeys(str(s).strip().upper() for s in payload.symbols if str(s).strip()))
+        if not symbols:
+            return {"status": "EMPTY", "results": []}
+        started = time.perf_counter()
+        results = await _load_rs_history_batch(symbols=symbols, days=payload.days, concurrency=payload.concurrency)
+        _db_save_batch(payload.run_id, results)
+        return {
+            "status": "BATCH_COMPLETE", "run_id": payload.run_id,
+            "batch_symbols": len(symbols), "processed_symbols": len(results),
+            "eligible_symbols": sum(1 for r in results if r.get("status") == "ELIGIBLE"),
+            "empty_symbols": sum(1 for r in results if r.get("status") == "EMPTY"),
+            "insufficient_history_symbols": sum(1 for r in results if r.get("status") == "INSUFFICIENT_HISTORY"),
+            "failed_symbols": sum(1 for r in results if r.get("status") == "ERROR"),
+            "database_persisted": True,
+            "elapsed_ms": round((time.perf_counter() - started) * 1000, 1),
+            "results": results,
+        }
+    except Exception as exc:
+        return {"status": "ERROR", "database_persisted": False,
+                "error": f"{type(exc).__name__}: {str(exc)[:240]}"}
 @app.post("/rs-finalize-client")
 async def rs_finalize_client(payload: RSFinalizeRequest):
     """Accept browser-held batch results and build the final cross-sectional ranking."""
@@ -2015,6 +2200,13 @@ async def rs_finalize_client(payload: RSFinalizeRequest):
             "message": "RS ranking withheld: retry ERROR symbols and finalize again.",
         }
  
+    try:
+        _db_finalize_run(payload.run_id, symbols, ordered_results, payload.days, payload.concurrency, payload.batch_size)
+    except Exception as exc:
+        return {"status": "STORAGE_ERROR", "ranking_status": "NOT_FINAL",
+                "database_persisted": False,
+                "error": f"Neon finalize failed: {type(exc).__name__}: {str(exc)[:240]}"}
+ 
     eligible_rows = _build_rs_rows(ordered_results)
     completed = len(symbols)
     total_batches = (completed + payload.batch_size - 1) // payload.batch_size
@@ -2058,13 +2250,16 @@ async def rs_finalize_client(payload: RSFinalizeRequest):
         "history_counts": [r.get("count", 0) for r in ordered_results if r.get("count", 0) > 0],
         "results": ordered_results,
     }
-    # GitHub is the durable checkpoint for Render Free (ephemeral local disk).
-    checkpoint_ok = _save_rs_checkpoint(ordered_results)
+    RS_CACHE["storage_mode"] = "NEON_POSTGRES"
+    RS_CACHE["checkpoint_persisted"] = True
+    RS_CACHE["checkpoint_saved_at"] = time.time()
+    RS_CACHE["checkpoint_error"] = None
     return {
         "status": RS_CACHE["status"],
-        "checkpoint_persisted": bool(checkpoint_ok),
+        "database_persisted": True,
+        "storage_mode": "NEON_POSTGRES",
         "checkpoint_saved_at": RS_CACHE.get("checkpoint_saved_at"),
-        "checkpoint_error": RS_CACHE.get("checkpoint_error"),
+        "checkpoint_error": None,
         "ranking_status": "FINAL",
         "requested_symbols": completed,
         "processed_symbols": completed,
@@ -2117,7 +2312,7 @@ progress{{width:100%;height:24px}}
 </style>
 </head>
 <body>
-<h2>Investment OS — RS Batch V5.2 Adaptive Retry</h2>
+<h2>Investment OS — RS Batch V6 Neon Auto-Save</h2>
 <p class="small">Một link → tuần tự chạy từng batch → Finalize. Không dùng Background Task dài.</p>
 <progress id="bar" value="0" max="100"></progress>
 <p id="pct">0%</p>
@@ -2125,7 +2320,7 @@ progress{{width:100%;height:24px}}
  
 <script>
 const CFG = {json.dumps(params)};
-const STORE_KEY = "investment_os_rs_batch_v5_1_" + CFG.limit + "_" + CFG.days + "_" + CFG.batch_size;
+const STORE_KEY = "investment_os_rs_batch_v6_neon_" + CFG.limit + "_" + CFG.days + "_" + CFG.batch_size;
 const out = document.getElementById("status");
 const bar = document.getElementById("bar");
 const pct = document.getElementById("pct");
@@ -2167,12 +2362,12 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
  
 // Adaptive recovery: if a large request receives HTTP 502, split it into
 // smaller requests. This avoids retrying the same failing 50-symbol payload.
-async function requestAdaptive(batchSymbols, depth=0) {{
+async function requestAdaptive(batchSymbols, runId, depth=0) {{
   let lastError = null;
   for (let attempt = 1; attempt <= 2; attempt++) {{
     try {{
       const response = await postJSON("/rs-batch-stateless", {{
-        symbols:batchSymbols, days:CFG.days,
+        run_id:runId, symbols:batchSymbols, days:CFG.days,
         // Reduce pressure on the data provider when recovering from failures.
         concurrency: depth > 0 ? 2 : CFG.concurrency
       }});
@@ -2197,7 +2392,7 @@ async function requestAdaptive(batchSymbols, depth=0) {{
       }}
       const recovered = [];
       for (let i = 0; i < missingOrFailed.length; i++) {{
-        recovered.push(...await requestAdaptive([missingOrFailed[i]], depth + 1));
+        recovered.push(...await requestAdaptive([missingOrFailed[i]], runId, depth + 1));
       }}
       return good.concat(recovered);
     }} catch(e) {{
@@ -2209,8 +2404,8 @@ async function requestAdaptive(batchSymbols, depth=0) {{
   if (batchSymbols.length > 1) {{
     const middle = Math.ceil(batchSymbols.length / 2);
     show(`HTTP 502/lỗi lô ở ${{batchSymbols.length}} mã; tự chia thành ${{middle}} + ${{batchSymbols.length-middle}} mã...`);
-    const left = await requestAdaptive(batchSymbols.slice(0, middle), depth + 1);
-    const right = await requestAdaptive(batchSymbols.slice(middle), depth + 1);
+    const left = await requestAdaptive(batchSymbols.slice(0, middle), runId, depth + 1);
+    const right = await requestAdaptive(batchSymbols.slice(middle), runId, depth + 1);
     return left.concat(right);
   }}
  
@@ -2230,17 +2425,28 @@ async function main() {{
       state.config.days === CFG.days &&
       state.config.batch_size === CFG.batch_size;
  
-    if (!compatible || !Array.isArray(state.symbols) || !Array.isArray(state.results)) {{
-      show("Đang lấy danh sách mã và tạo phiên RS có thể khôi phục...");
-      const manifest = await getJSON(`/rs-universe?limit=${{CFG.limit}}`);
-      if (manifest.status !== "OK") throw new Error(JSON.stringify(manifest));
-      state = {{
-        config:{{limit:CFG.limit,days:CFG.days,batch_size:CFG.batch_size,concurrency:CFG.concurrency}},
-        symbols:manifest.symbols, results:[], completedBatches:0
-      }};
+    if (!compatible || !Array.isArray(state.symbols) || !Array.isArray(state.results) || !state.run_id) {{
+      show("Đang kiểm tra phiên RS đã lưu trên Neon...");
+      const resumed = await getJSON("/rs-resume");
+      if (resumed.status === "OK" && resumed.days === CFG.days && resumed.batch_size === CFG.batch_size) {{
+        state = {{ run_id:resumed.run_id,
+          config:{{limit:CFG.limit,days:CFG.days,batch_size:CFG.batch_size,concurrency:CFG.concurrency}},
+          symbols:resumed.symbols, results:resumed.results || [], completedBatches:0 }};
+        show("Đã tìm thấy phiên RS chưa hoàn thành trên Neon. Đang tiếp tục...");
+      }} else {{
+        show("Chưa có phiên đang chạy. Đang tạo phiên RS mới...");
+        const manifest = await getJSON(`/rs-universe?limit=${{CFG.limit}}&days=${{CFG.days}}&concurrency=${{CFG.concurrency}}&batch_size=${{CFG.batch_size}}`);
+        if (manifest.status !== "OK") throw new Error(JSON.stringify(manifest));
+        state = {{ run_id:manifest.run_id,
+          config:{{limit:CFG.limit,days:CFG.days,batch_size:CFG.batch_size,concurrency:CFG.concurrency}},
+          symbols:manifest.symbols, results:[], completedBatches:0 }};
+      }}
+      saveState(state);
+    }} else {{
+      const restored = await getJSON(`/rs-run-restore?run_id=${{encodeURIComponent(state.run_id)}}`);
+      if (restored.status === "OK") state.results = restored.results || state.results;
       saveState(state);
     }}
- 
     const symbols = state.symbols;
     const total = Math.ceil(symbols.length / CFG.batch_size);
     const bySymbol = new Map((state.results || []).map(x => [String(x.symbol).toUpperCase(), x]));
@@ -2256,8 +2462,8 @@ async function main() {{
         updateProgress(Math.min((b + 1) * CFG.batch_size, symbols.length), symbols.length);
         continue;
       }}
-      show(`Đang xử lý batch ${{b+1}}/${{total}} (${{missing.length}} mã cần lấy dữ liệu)...\nKết quả đã lưu trên trình duyệt; có thể tiếp tục nếu gián đoạn.`);
-      const recoveredResults = await requestAdaptive(missing);
+      show(`Đang xử lý batch ${{b+1}}/${{total}} (${{missing.length}} mã cần lấy dữ liệu)...\nKết quả batch đã lưu trên Neon; có thể tiếp tục sau khi Render khởi động lại.`);
+      const recoveredResults = await requestAdaptive(missing, state.run_id);
       for (const item of recoveredResults) bySymbol.set(String(item.symbol).toUpperCase(), item);
       const pending = missing.filter(sym => {{
         const saved = bySymbol.get(String(sym).toUpperCase());
@@ -2280,20 +2486,20 @@ async function main() {{
     saveState(state);
     show("Tất cả batch đã có kết quả. Đang tính RS Rating 1–99...");
     const final = await postJSON("/rs-finalize-client", {{
-      symbols, results:state.results, days:CFG.days,
+      run_id:state.run_id, symbols, results:state.results, days:CFG.days,
       concurrency:CFG.concurrency, batch_size:CFG.batch_size
     }});
     updateProgress(state.results.filter(x => x.status !== "ERROR").length, symbols.length);
     show(final);
-    if (final.ranking_status === "FINAL" && final.checkpoint_persisted === true) {{
-      out.textContent += "\\n\\nHOÀN TẤT VÀ ĐÃ LƯU GITHUB. Mở /rs?top_n=50 để xem RS; /leaders có thể khôi phục dữ liệu sau khi Render khởi động lại.";
+    if (final.ranking_status === "FINAL" && final.database_persisted === true) {{
+      out.textContent += "\\n\\nHOÀN TẤT VÀ ĐÃ LƯU NEON POSTGRES. Mở /rs?top_n=50 để xem RS; /leaders có thể khôi phục dữ liệu sau khi Render khởi động lại.";
       state.final = true;
-      state.checkpoint_persisted = true;
+      state.database_persisted = true;
       saveState(state);
     }} else if (final.ranking_status === "FINAL") {{
-      out.textContent += "\\n\\nRS ĐÃ TÍNH XONG NHƯNG CHƯA LƯU ĐƯỢC GITHUB. KHÔNG khởi động lại Render hoặc đóng tab. Kiểm tra GITHUB_TOKEN và checkpoint_error trong kết quả, sau đó gửi ảnh cho ChatGPT.";
+      out.textContent += "\\n\\nRS ĐÃ TÍNH XONG NHƯNG CHƯA LƯU ĐƯỢC NEON. Không chạy Leaders; gửi lỗi cho ChatGPT.";
       state.final = true;
-      state.checkpoint_persisted = false;
+      state.database_persisted = false;
       saveState(state);
     }}
   }} catch(e) {{
@@ -2346,7 +2552,7 @@ async def rs_ranking(
         "source": "VCI universe + DNSE history",
         "status": status,
         "ranking_status": "FINAL",
-        "version": "RS_BATCH_V3",
+        "version": "RS_BATCH_V6_NEON",
         "formula": {"3m": "40%", "6m": "30%", "9m": "20%", "12m": "10%"},
         "definition": {
             "3m": "% change in price over latest ~63 trading sessions",
@@ -2478,6 +2684,12 @@ async def rs_history_test(
  
 @app.on_event("startup")
 async def _restore_rs_checkpoint_on_startup():
-    """Restore finalized RS state from GitHub whenever this Render process starts."""
-    _restore_rs_checkpoint()
+    """Initialize Neon schema and restore finalized RS if a saved run exists."""
+    try:
+        _db_init()
+        _restore_rs_checkpoint()
+    except Exception as exc:
+        RS_CACHE["storage_mode"] = "NEON_POSTGRES"
+        RS_CACHE["checkpoint_persisted"] = False
+        RS_CACHE["checkpoint_error"] = f"Neon startup check failed: {type(exc).__name__}: {str(exc)[:180]}"
     return None
