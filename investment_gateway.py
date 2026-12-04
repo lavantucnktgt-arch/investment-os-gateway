@@ -224,7 +224,7 @@ def _load_final_run_into_cache(run):
     ordered = [by_symbol[s] for s in symbols if s in by_symbol]
     rows = _build_rs_rows(ordered)
     RS_CACHE.update({
-        "status": run.get("status", "OK"), "ranking_status": "FINAL",
+        "status": ("OK" if run.get("status") == "FINAL" else run.get("status", "OK")), "ranking_status": "FINAL",
         "requested_symbols": run.get("requested_symbols", len(symbols)),
         "processed_symbols": run.get("processed_symbols", len(ordered)),
         "successful_symbols": sum(1 for x in ordered if x.get("status") in ("ELIGIBLE", "INSUFFICIENT_HISTORY")),
