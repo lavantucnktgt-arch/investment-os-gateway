@@ -19,7 +19,7 @@ except Exception:
 from adapters.dnse import fetch_dnse_ohlcv
 app = FastAPI(
     title="Investment OS Data Gateway",
-    version="8.2.0",
+    version="8.3.0",
 )
 # ---------------------------------------------------------------------------
 # NEON POSTGRES STORAGE (Render Free compatible; no local persistent disk)
@@ -1293,9 +1293,9 @@ async def leaders(
 ):
     """Leaders = 60% normalized RS + 40% own-history liquidity ratio.
  
-    Liquidity ratio = estimated current turnover / mean estimated turnover
-    of the 10 PREVIOUS completed sessions; estimated turnover = price * volume.
-    History requests are processed in small batches to limit peak memory use.
+    Filter by existing RS and minimum price BEFORE requesting DNSE history.
+    This avoids unnecessary upstream requests while preserving the score.
+    Liquidity uses estimated price*volume, not exact exchange turnover.
     """
     if not RS_CACHE.get("by_symbol"):
         _restore_rs_checkpoint()
@@ -1304,7 +1304,7 @@ async def leaders(
         return {
             "source": "Investment OS",
             "status": "DATA_INSUFFICIENT",
-            "version": "LEADER_V7_8_RS60_VALUE_RATIO40_NEON",
+            "version": "LEADER_V8_3_PREFILTER_RS60_VALUE_RATIO40_NEON",
             "reason": "RS cache is not ready",
             "next": "Check /rs-status",
         }
@@ -1320,13 +1320,7 @@ async def leaders(
             row["symbol"] = str(row["symbol"]).upper()
             stocks.append(row)
  
-    # Small bounded batches avoid creating hundreds of pending tasks at once.
-    history_concurrency = 4
-    history_batch_size = 10
-    semaphore = asyncio.Semaphore(history_concurrency)
     rs_map = RS_CACHE.get("by_symbol", {})
-    eligible = []
- 
     diagnostics = {
         "priced_stocks": len(stocks),
         "missing_rs": 0,
@@ -1334,25 +1328,38 @@ async def leaders(
         "below_min_price": 0,
         "below_min_average_value": 0,
         "passed_all_filters": 0,
+        "history_candidates": 0,
     }
  
-    for offset in range(0, len(stocks), history_batch_size):
-        batch = stocks[offset:offset + history_batch_size]
+    # Critical optimization: discard stocks that cannot qualify BEFORE
+    # making any DNSE history request. Scoring rules remain unchanged.
+    candidates = []
+    for stock in stocks:
+        rs_row = rs_map.get(stock["symbol"])
+        if not rs_row:
+            diagnostics["missing_rs"] += 1
+            continue
+        if stock["price"] < min_price:
+            diagnostics["below_min_price"] += 1
+            continue
+        candidates.append((stock, rs_row))
+ 
+    diagnostics["history_candidates"] = len(candidates)
+    history_concurrency = 4
+    history_batch_size = 10
+    semaphore = asyncio.Semaphore(history_concurrency)
+    eligible = []
+ 
+    for offset in range(0, len(candidates), history_batch_size):
+        batch = candidates[offset:offset + history_batch_size]
         averages = await asyncio.gather(*(
             _get_previous_10_session_value(stock["symbol"], semaphore)
-            for stock in batch
+            for stock, _ in batch
         ))
  
-        for stock, average in zip(batch, averages):
-            rs_row = rs_map.get(stock["symbol"])
-            if not rs_row:
-                diagnostics["missing_rs"] += 1
-                continue
+        for (stock, rs_row), average in zip(batch, averages):
             if average is None or average <= 0:
                 diagnostics["missing_or_insufficient_history"] += 1
-                continue
-            if stock["price"] < min_price:
-                diagnostics["below_min_price"] += 1
                 continue
             if average < min_value_billion * 1_000_000_000:
                 diagnostics["below_min_average_value"] += 1
@@ -1389,7 +1396,6 @@ async def leaders(
             })
             diagnostics["passed_all_filters"] += 1
  
-        # Explicitly release per-batch references before requesting the next batch.
         del averages
         del batch
  
@@ -1401,7 +1407,7 @@ async def leaders(
     return {
         "source": "VCI current quote + DNSE daily OHLCV",
         "status": "OK",
-        "version": "LEADER_V7_8_RS60_VALUE_RATIO40_NEON",
+        "version": "LEADER_V8_3_PREFILTER_RS60_VALUE_RATIO40_NEON",
         "weights": {"rs": 0.60, "liquidity": 0.40},
         "group_strength_in_formula": False,
         "liquidity_formula": "min(100, 50 * (current_value / previous_10_session_avg_value))",
@@ -1425,8 +1431,6 @@ async def leaders(
         },
         "failed_batch_details": data.get("failed_batch_details", []),
     }
- 
- 
 async def _load_rs_history_batch(
     symbols,
     days=600,
